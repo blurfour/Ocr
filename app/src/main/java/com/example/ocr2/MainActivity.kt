@@ -8,9 +8,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
+import java.io.InputStream
+import kotlin.math.pow
+import kotlin.math.sqrt
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -253,8 +261,6 @@ private fun runOcr(
     onStart()
     scope.launch(Dispatchers.IO) {
         try {
-            Log.d("OCR", "OCR処理開始: ${uris.size}ページ")
-            
             val recognizer = TextRecognition.getClient(
                 JapaneseTextRecognizerOptions.Builder().build()
             )
@@ -263,13 +269,44 @@ private fun runOcr(
             val detectedLanguagesSet = mutableSetOf<String>()
             
             for ((pageIndex, uri) in uris.withIndex()) {
-                // 画像前処理を削除 - ML Kitに元画像をそのまま渡す
-                val image = InputImage.fromFilePath(context, uri)
+                // 多段パイプライン: GmsDocumentScannerの補正済み画像 → デワープ処理 → OCR
+                // ステップ1: 曲面歪み補正（デワープ）
+                val dewarpedBitmap = dewarpBookPage(context, uri)
+                
+                val image = if (dewarpedBitmap != null) {
+                    // デワープ済み画像をOCRに渡す
+                    Log.d("OCR", "ページ${pageIndex + 1}: デワープ処理済み画像を使用")
+                    InputImage.fromBitmap(dewarpedBitmap, 0)
+                } else {
+                    // デワープ失敗時は元画像を使用
+                    Log.d("OCR", "ページ${pageIndex + 1}: デワープ失敗、元画像を使用")
+                    InputImage.fromFilePath(context, uri)
+                }
+                
+                // 画像解像度をログ出力
+                Log.d("OCR", "ページ${pageIndex + 1}: 画像解像度 = ${image.width}x${image.height}px, フォーマット = ${image.format}, 回転 = ${image.rotationDegrees}°")
+                
+                // ステップ2: ML Kitでディープラーニング認識
                 val result = recognizer.process(image).await()
+                
+                // デワープ済みビットマップをリサイクル
+                dewarpedBitmap?.recycle()
+                
+                // OCR結果の統計情報をログ出力
+                val totalBlocks = result.textBlocks.size
+                val totalLines = result.textBlocks.sumOf { it.lines.size }
+                val totalElements = result.textBlocks.sumOf { block -> block.lines.sumOf { it.elements.size } }
+                val avgConfidence = result.textBlocks
+                    .flatMap { it.lines }
+                    .mapNotNull { it.confidence }
+                    .average()
+                    .takeIf { !it.isNaN() } ?: 0.0
+                
+                Log.d("OCR", "ページ${pageIndex + 1}: ブロック数=$totalBlocks, ライン数=$totalLines, 要素数=$totalElements, 平均信頼度=${String.format("%.2f", avgConfidence)}")
+                Log.d("OCR", "ページ${pageIndex + 1}: 認識テキスト長=${result.text.length}文字")
                 
                 // テキストの方向を判定（縦書き or 横書き）
                 val isVertical = detectTextOrientation(result.textBlocks)
-                Log.d("OCR", "テキスト方向: ${if (isVertical) "縦書き" else "横書き"}")
                 
                 // テキストブロックを座標でソート
                 val sortedBlocks = if (isVertical) {
@@ -309,13 +346,9 @@ private fun runOcr(
                             if (lang.isNotBlank()) detectedLanguagesSet.add(lang)
                         }
                         
-                        // すべてのテキストを抽出（信頼度フィルタリングなし）
-                        val text = line.text
-                        val confidence = line.confidence ?: 0f
-                        
-                        if (text.isNotBlank()) {
-                            sb.appendLine(text)
-                            Log.d("OCR", "抽出: $text (confidence: $confidence) [x: ${line.boundingBox?.right}, y: ${line.boundingBox?.top}]")
+                        // すべてのテキストを抽出（フィルタリングなし）
+                        if (line.text.isNotBlank()) {
+                            sb.appendLine(line.text)
                         }
                     }
                 }
@@ -328,7 +361,6 @@ private fun runOcr(
                 "検出言語: なし"
             }
             
-            Log.d("OCR", "OCR処理完了")
             onSuccess(sb.toString(), languagesText)
         } catch (e: Exception) {
             Log.e("OCR", "OCRエラー: ${e.message}", e)
@@ -380,4 +412,80 @@ private suspend fun downloadJapaneseTextRecognizerModel(context: android.content
         dummyBitmap.recycle()
     }
 }
+
+// 文庫本の曲面歪み補正（デワープ）処理
+// 中央部分の湾曲を平坦化するメッシュベースの変形処理
+private fun dewarpBookPage(context: Context, uri: Uri): Bitmap? {
+    return try {
+        val inputStream: InputStream? = context.contentResolver.openInputStream(uri)
+        val originalBitmap = BitmapFactory.decodeStream(inputStream)
+        inputStream?.close()
+        
+        if (originalBitmap == null) {
+            Log.e("Dewarp", "元画像の読み込みに失敗しました")
+            return null
+        }
+        
+        val width = originalBitmap.width
+        val height = originalBitmap.height
+        
+        // 出力用のビットマップを作成
+        val dewarpedBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(dewarpedBitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        
+        // メッシュグリッドの分割数
+        val meshWidth = 20
+        val meshHeight = 20
+        
+        // 薄板スプライン（TPS）風の変形を簡易実装
+        // 中央部分（x軸の中心付近）で湾曲を検出し、補正
+        val centerX = width / 2f
+        val warpStrength = 0.15f // 湾曲の強度（調整可能）
+        
+        // メッシュ変形を適用
+        for (i in 0 until meshHeight) {
+            for (j in 0 until meshWidth) {
+                val srcX = j * width / meshWidth.toFloat()
+                val srcY = i * height / meshHeight.toFloat()
+                
+                // 中央からの距離に基づいて湾曲補正を適用
+                val distanceFromCenter = kotlin.math.abs(srcX - centerX) / centerX
+                val warpOffset = warpStrength * (1f - distanceFromCenter.pow(2)) * height * 0.05f
+                
+                // 補正後の座標（中央部分を外側に引き伸ばす）
+                val dstY = srcY - warpOffset
+                
+                // 小さな領域をコピー
+                val cellWidth = width / meshWidth.toFloat()
+                val cellHeight = height / meshHeight.toFloat()
+                
+                val srcRect = android.graphics.Rect(
+                    srcX.toInt(),
+                    srcY.toInt(),
+                    (srcX + cellWidth).toInt().coerceAtMost(width),
+                    (srcY + cellHeight).toInt().coerceAtMost(height)
+                )
+                
+                val dstRect = android.graphics.RectF(
+                    srcX,
+                    dstY,
+                    srcX + cellWidth,
+                    dstY + cellHeight
+                )
+                
+                canvas.drawBitmap(originalBitmap, srcRect, dstRect, paint)
+            }
+        }
+        
+        originalBitmap.recycle()
+        
+        Log.d("Dewarp", "デワープ処理完了: ${width}x${height}px")
+        dewarpedBitmap
+    } catch (e: Exception) {
+        Log.e("Dewarp", "デワープ処理エラー: ${e.message}", e)
+        null
+    }
+}
+
 
