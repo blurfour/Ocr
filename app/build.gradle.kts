@@ -57,6 +57,8 @@ dependencies {
     // ML Kit Text Recognition v2
     implementation("com.google.mlkit:text-recognition:16.0.0")
     implementation("com.google.mlkit:text-recognition-japanese:16.0.0")
+    // ML Kit Language Identification
+    implementation("com.google.android.gms:play-services-mlkit-language-id:17.0.0")
     // Coroutines Task await for Google Tasks
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
     testImplementation(libs.junit)
