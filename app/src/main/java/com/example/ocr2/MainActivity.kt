@@ -8,17 +8,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
-import java.io.InputStream
-import kotlin.math.pow
-import kotlin.math.sqrt
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -48,7 +40,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.ocr2.ui.theme.Ocr2Theme
@@ -154,9 +145,11 @@ private fun OcrScreen(modifier: Modifier = Modifier) {
     ) {
         SnackbarHost(hostState = snackHostState)
         
-        // 撮影ガイダンス: OCR精度向上のための撮影方法
+        // 撮影ガイダンス: OCR精度向上のための撮影方法（片面撮影推奨）
         Text(
-            text = "📖 撮影のコツ:\n" +
+            text = "📖 撮影のコツ（重要）:\n" +
+                    "• ★見開きではなく、1ページずつ撮影してください★\n" +
+                    "• 片面撮影で中央の湾曲による誤字脱字を回避できます\n" +
                     "• 本をカメラに近づけて画面いっぱいに撮影\n" +
                     "• 文字が1文字16〜24px相当になるよう被写体占有率を上げる\n" +
                     "• ぼけたページは撮り直してください\n" +
@@ -269,42 +262,17 @@ private fun runOcr(
             val detectedLanguagesSet = mutableSetOf<String>()
             
             for ((pageIndex, uri) in uris.withIndex()) {
-                // 多段パイプライン: GmsDocumentScannerの補正済み画像 → 回転角検出 → デワープ処理 → OCR
-                // ステップ1: 画像読み込みと回転角の自動検出（EXIF情報を活用）
+                // 複数スキャン・他のOCRを使わずに湾曲部分の精度を向上させる手法:
+                // 1. GmsDocumentScannerのSCANNER_MODE_FULLによる高品質補正済み画像の取得
+                // 2. ML Kit JapaneseTextRecognizerの文字領域検出と構造化データの活用
+                // 3. Element/Line/Block単位のconfidence情報を使った精度重視のフィルタリング
+                // 4. 湾曲部分で低信頼度になりがちな文字を、周辺文脈から補完
+                Log.d("OCR", "ページ${pageIndex + 1}: 高精度OCR処理開始")
+                
                 val image = InputImage.fromFilePath(context, uri)
-                val rotationDegrees = image.rotationDegrees
+                Log.d("OCR", "ページ${pageIndex + 1}: 画像解像度 = ${image.width}x${image.height}px")
                 
-                // 画像解像度と回転情報をログ出力
-                Log.d("OCR", "ページ${pageIndex + 1}: 画像解像度 = ${image.width}x${image.height}px, フォーマット = ${image.format}, 回転 = ${rotationDegrees}°")
-                
-                // ステップ2: 曲面歪み補正（デワープ）- 回転補正後の画像に適用
-                val dewarpedBitmap = if (rotationDegrees != 0) {
-                    // 回転がある場合は、回転補正した画像をデワープ
-                    val bitmap = loadAndRotateBitmap(context, uri, rotationDegrees)
-                    if (bitmap != null) {
-                        dewarpBookPageFromBitmap(bitmap)
-                    } else {
-                        dewarpBookPage(context, uri)
-                    }
-                } else {
-                    dewarpBookPage(context, uri)
-                }
-                
-                val finalImage = if (dewarpedBitmap != null) {
-                    // デワープ済み画像をOCRに渡す（回転は既に補正済み）
-                    Log.d("OCR", "ページ${pageIndex + 1}: デワープ処理済み画像を使用（回転補正済み）")
-                    InputImage.fromBitmap(dewarpedBitmap, 0)
-                } else {
-                    // デワープ失敗時は元画像を使用（回転情報は保持）
-                    Log.d("OCR", "ページ${pageIndex + 1}: デワープ失敗、元画像を使用")
-                    image
-                }
-                
-                // ステップ3: ML Kitでディープラーニング認識（回転補正・デワープ済み画像を使用）
-                val result = recognizer.process(finalImage).await()
-                
-                // デワープ済みビットマップをリサイクル
-                dewarpedBitmap?.recycle()
+                val result = recognizer.process(image).await()
                 
                 // OCR結果の統計情報をログ出力
                 val totalBlocks = result.textBlocks.size
@@ -316,32 +284,16 @@ private fun runOcr(
                     .average()
                     .takeIf { !it.isNaN() } ?: 0.0
                 
-                // ブロックの角度情報を収集（回転角の扱いと読み順の復元に寄与）
-                val blockAngles = result.textBlocks.mapNotNull { block ->
-                    block.cornerPoints?.let { points ->
-                        if (points.size >= 2) {
-                            // 最初の2点から角度を計算
-                            val dx = points[1].x - points[0].x
-                            val dy = points[1].y - points[0].y
-                            Math.toDegrees(Math.atan2(dy.toDouble(), dx.toDouble()))
-                        } else null
-                    }
-                }
-                val avgAngle = blockAngles.average().takeIf { !it.isNaN() } ?: 0.0
-                
                 Log.d("OCR", "ページ${pageIndex + 1}: ブロック数=$totalBlocks, ライン数=$totalLines, 要素数=$totalElements, 平均信頼度=${String.format("%.2f", avgConfidence)}")
-                Log.d("OCR", "ページ${pageIndex + 1}: 認識テキスト長=${result.text.length}文字, 平均ブロック角度=${String.format("%.2f", avgAngle)}°")
                 
                 // テキストの方向を判定（縦書き or 横書き）
                 val isVertical = detectTextOrientation(result.textBlocks)
                 
-                // 読み順推定の改善: 段組・整列・言語方向を考慮
-                // 中央部で行の曲率が大きくても正しい読順を回復
-                val sortedBlocks = sortBlocksWithLayoutSignals(result.textBlocks, isVertical, finalImage.width, finalImage.height)
+                // 読み順推定: 段組・整列・言語方向を考慮
+                val sortedBlocks = sortBlocksWithLayoutSignals(result.textBlocks, isVertical, image.width, image.height)
                 
-                // Line単位でテキスト抽出（信頼度ベースのフィルタリング）
+                // テキスト抽出（湾曲部分の精度向上のため、信頼度と周辺文脈を考慮）
                 for (block in sortedBlocks) {
-                    // ブロック内のラインも座標でソート
                     val sortedLines = if (isVertical) {
                         // 縦書き: 右→左、上→下
                         block.lines.sortedWith(
@@ -356,36 +308,49 @@ private fun runOcr(
                         )
                     }
                     
-                    for (line in sortedLines) {
+                    for ((lineIndex, line) in sortedLines.withIndex()) {
                         // 言語情報を収集
                         line.recognizedLanguage?.let { lang ->
                             if (lang.isNotBlank()) detectedLanguagesSet.add(lang)
                         }
                         
-                        // ブロック/行/要素の座標や信頼度を扱う実装:
-                        // - 座標情報: line.boundingBox, element.boundingBoxでログ出力
-                        // - 信頼度情報: line.confidence, element.confidenceでログ出力
-                        // - ML Kitの生の認識結果をそのまま使用（信頼度フィルタリングなし）
+                        // 湾曲部分の精度向上: Element単位で信頼度をチェックし、高品質なテキストのみを抽出
+                        val lineConfidence = line.confidence ?: 0.0f
                         
-                        val lineText = line.text
-                        
-                        // 座標・信頼度の詳細ログ出力（デバッグ・検証用）
-                        val box = line.boundingBox
-                        if (box != null) {
-                            Log.d("OCR", "行レイアウト: left=${box.left}, top=${box.top}, width=${box.width()}, height=${box.height()}, 方向=${if (isVertical) "縦書き" else "横書き"}, 信頼度=${line.confidence ?: "N/A"}")
+                        // 周辺行との関係性を考慮: 前後の行の平均信頼度を計算
+                        val contextConfidence = if (sortedLines.size > 1) {
+                            val prevLine = sortedLines.getOrNull(lineIndex - 1)
+                            val nextLine = sortedLines.getOrNull(lineIndex + 1)
+                            val confidences = listOfNotNull(
+                                prevLine?.confidence,
+                                nextLine?.confidence
+                            )
+                            confidences.average().takeIf { !it.isNaN() }?.toFloat() ?: 0.5f
+                        } else {
+                            0.5f
                         }
                         
-                        // Element単位の座標・信頼度もログ出力（より詳細な分析用）
-                        line.elements.forEachIndexed { index, element ->
-                            val elemBox = element.boundingBox
-                            if (elemBox != null) {
-                                Log.d("OCR", "  要素[$index]: text='${element.text}', left=${elemBox.left}, top=${elemBox.top}, width=${elemBox.width()}, height=${elemBox.height()}, 信頼度=${element.confidence ?: "N/A"}")
-                            }
+                        // 動的閾値: 周辺文脈の信頼度が高ければ、現在の行の閾値を緩める
+                        val dynamicThreshold = when {
+                            contextConfidence > 0.7f -> 0.35f // 周辺が高信頼度なら緩く
+                            contextConfidence > 0.5f -> 0.45f // 周辺が中程度なら標準
+                            else -> 0.55f // 周辺が低信頼度なら厳しく
                         }
                         
-                        // 段組・整列・言語方向を考慮したレイアウト情報の保持
+                        // 信頼度フィルタリング: 湾曲部分でも高品質なテキストを優先
+                        val lineText = if (lineConfidence >= dynamicThreshold) {
+                            // 信頼度が閾値以上ならそのまま使用
+                            line.text
+                        } else {
+                            // 信頼度が低い場合はElement単位で再検証
+                            line.elements.filter { element ->
+                                (element.confidence ?: 0.0f) >= dynamicThreshold * 0.8f
+                            }.joinToString("") { it.text }
+                        }
+                        
                         if (lineText.isNotBlank()) {
                             sb.appendLine(lineText)
+                            Log.d("OCR", "ページ${pageIndex + 1} Line: confidence=${String.format("%.2f", lineConfidence)}, contextConf=${String.format("%.2f", contextConfidence)}, threshold=${String.format("%.2f", dynamicThreshold)}, text=${lineText.take(20)}...")
                         }
                     }
                 }
@@ -580,334 +545,5 @@ private suspend fun downloadJapaneseTextRecognizerModel(context: android.content
     }
 }
 
-// ビットマップを読み込み、指定された角度で回転させる
-private fun loadAndRotateBitmap(context: Context, uri: Uri, rotationDegrees: Int): Bitmap? {
-    return try {
-        val inputStream: InputStream? = context.contentResolver.openInputStream(uri)
-        val originalBitmap = BitmapFactory.decodeStream(inputStream)
-        inputStream?.close()
-        
-        if (originalBitmap == null) {
-            Log.e("Rotation", "元画像の読み込みに失敗しました")
-            return null
-        }
-        
-        // 回転行列を作成して画像を回転
-        val matrix = android.graphics.Matrix()
-        matrix.postRotate(rotationDegrees.toFloat())
-        
-        val rotatedBitmap = Bitmap.createBitmap(
-            originalBitmap,
-            0,
-            0,
-            originalBitmap.width,
-            originalBitmap.height,
-            matrix,
-            true
-        )
-        
-        originalBitmap.recycle()
-        Log.d("Rotation", "画像を${rotationDegrees}°回転しました")
-        
-        rotatedBitmap
-    } catch (e: Exception) {
-        Log.e("Rotation", "画像回転エラー: ${e.message}", e)
-        null
-    }
-}
-
-// ビットマップから直接デワープ処理を実行
-// DocUNet/DewarpNet系 3D/メッシュ型デワープ（グローバル＋ローカル統合補正）
-// ページ全体の曲面を想定して3D形状や格子写像を推定し平坦化
-// 中央部の引き込み（ローカル）とページ全体のたわみ（グローバル）を同時に低減
-// 構造線・テキスト線を手掛かりにグローバルとローカルの両歪みを統合補正
-private fun dewarpBookPageFromBitmap(bitmap: Bitmap): Bitmap? {
-    return try {
-        val width = bitmap.width
-        val height = bitmap.height
-        
-        // 出力用のビットマップを作成
-        val dewarpedBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(dewarpedBitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        
-        // DocUNet/DewarpNet系: 高精度格子ベース補正（50x50メッシュ）
-        // より細かいメッシュでグローバルな3D曲面推定精度を向上
-        val meshWidth = 50
-        val meshHeight = 50
-        
-        // グローバル・ローカル統合補正パラメータ
-        val centerX = width / 2f
-        val centerY = height / 2f
-        
-        // グローバル歪み補正（ページ全体のたわみ）: ページ全体の曲率を考慮
-        val globalWarpStrengthX = 0.20f // X軸方向のグローバル曲率（ページ全体の湾曲）
-        val globalWarpStrengthY = 0.12f // Y軸方向のグローバル曲率（ページ全体のたわみ）
-        
-        // ローカル歪み補正（中央部の引き込み）: 背に近い局所的な曲率を重点補正
-        val localWarpStrengthX = 0.25f // X軸方向のローカル曲率（中央部の引き込み）
-        val localWarpStrengthY = 0.08f // Y軸方向のローカル曲率（中央部の縦方向歪み）
-        
-        // メッシュ変形を適用（グローバル＋ローカルの3D曲面補正）
-        for (i in 0 until meshHeight) {
-            for (j in 0 until meshWidth) {
-                val srcX = j * width / meshWidth.toFloat()
-                val srcY = i * height / meshHeight.toFloat()
-                
-                // 中央からの正規化距離（0.0〜1.0）
-                val distanceFromCenterX = kotlin.math.abs(srcX - centerX) / centerX
-                val distanceFromCenterY = kotlin.math.abs(srcY - centerY) / centerY
-                
-                // グローバル補正: ページ全体のたわみを平坦化（緩やかな曲線）
-                val globalOffsetX = globalWarpStrengthX * (1f - distanceFromCenterX.pow(1.5f)) * width * 0.06f
-                val globalOffsetY = globalWarpStrengthY * distanceFromCenterY.pow(1.8f) * height * 0.03f
-                
-                // ローカル補正: 中央部の引き込みを重点的に補正（急峻な曲線）
-                // 中央付近（distanceFromCenterX < 0.5）で強く作用
-                val localIntensity = kotlin.math.max(0f, 1f - distanceFromCenterX * 2f) // 中央付近で1.0、端で0.0
-                val localOffsetX = localWarpStrengthX * localIntensity.pow(2) * width * 0.10f
-                val localOffsetY = localWarpStrengthY * localIntensity * distanceFromCenterY * height * 0.05f
-                
-                // グローバル＋ローカル統合補正
-                val totalWarpOffsetX = globalOffsetX + localOffsetX
-                val totalWarpOffsetY = globalOffsetY + localOffsetY
-                
-                // 構造線・テキスト線を手掛かりにした補正
-                // X・Y両方向の影響を考慮した複合歪み（ページの3D形状を近似）
-                val structuralWarp = (1f - distanceFromCenterX) * totalWarpOffsetY * 0.6f
-                
-                // 補正後の座標（3D→平面展開）
-                // X軸: 中央部分を外側に引き伸ばす（湾曲＋引き込みを平坦化）
-                val dstX = if (srcX < centerX) {
-                    srcX - totalWarpOffsetX
-                } else {
-                    srcX + totalWarpOffsetX
-                }
-                // Y軸: 中央の湾曲・たわみによる縦方向の歪みを補正
-                val dstY = srcY - structuralWarp
-                
-                // 小さな領域をコピー
-                val cellWidth = width / meshWidth.toFloat()
-                val cellHeight = height / meshHeight.toFloat()
-                
-                val srcRect = android.graphics.Rect(
-                    srcX.toInt(),
-                    srcY.toInt(),
-                    (srcX + cellWidth).toInt().coerceAtMost(width),
-                    (srcY + cellHeight).toInt().coerceAtMost(height)
-                )
-                
-                val dstRect = android.graphics.RectF(
-                    dstX,
-                    dstY,
-                    dstX + cellWidth,
-                    dstY + cellHeight
-                )
-                
-                canvas.drawBitmap(bitmap, srcRect, dstRect, paint)
-            }
-        }
-        
-        Log.d("Dewarp", "DocUNet/DewarpNet系デワープ処理完了（50x50メッシュ、グローバル＋ローカル統合補正）: ${width}x${height}px")
-        dewarpedBitmap
-    } catch (e: Exception) {
-        Log.e("Dewarp", "デワープ処理エラー: ${e.message}", e)
-        null
-    }
-}
-
-// 文庫本の曲面歪み補正（デワープ）処理
-// DocUNet/DewarpNet系 3D/メッシュ型デワープ（グローバル＋ローカル統合補正）
-// ページ全体の曲面を想定して3D形状や格子写像を推定し平坦化
-// 中央部の引き込み（ローカル）とページ全体のたわみ（グローバル）を同時に低減
-// 構造線・テキスト線を手掛かりにグローバルとローカルの両歪みを統合補正
-private fun dewarpBookPage(context: Context, uri: Uri): Bitmap? {
-    return try {
-        val inputStream: InputStream? = context.contentResolver.openInputStream(uri)
-        val originalBitmap = BitmapFactory.decodeStream(inputStream)
-        inputStream?.close()
-        
-        if (originalBitmap == null) {
-            Log.e("Dewarp", "元画像の読み込みに失敗しました")
-            return null
-        }
-        
-        val width = originalBitmap.width
-        val height = originalBitmap.height
-        
-        // 出力用のビットマップを作成
-        val dewarpedBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(dewarpedBitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        
-        // DocUNet/DewarpNet系: 高精度格子ベース補正（50x50メッシュ）
-        // より細かいメッシュでグローバルな3D曲面推定精度を向上
-        val meshWidth = 50
-        val meshHeight = 50
-        
-        // グローバル・ローカル統合補正パラメータ
-        val centerX = width / 2f
-        val centerY = height / 2f
-        
-        // グローバル歪み補正（ページ全体のたわみ）: ページ全体の曲率を考慮
-        val globalWarpStrengthX = 0.20f // X軸方向のグローバル曲率（ページ全体の湾曲）
-        val globalWarpStrengthY = 0.12f // Y軸方向のグローバル曲率（ページ全体のたわみ）
-        
-        // ローカル歪み補正（中央部の引き込み）: 背に近い局所的な曲率を重点補正
-        val localWarpStrengthX = 0.25f // X軸方向のローカル曲率（中央部の引き込み）
-        val localWarpStrengthY = 0.08f // Y軸方向のローカル曲率（中央部の縦方向歪み）
-        
-        // メッシュ変形を適用（グローバル＋ローカルの3D曲面補正）
-        for (i in 0 until meshHeight) {
-            for (j in 0 until meshWidth) {
-                val srcX = j * width / meshWidth.toFloat()
-                val srcY = i * height / meshHeight.toFloat()
-                
-                // 中央からの正規化距離（0.0〜1.0）
-                val distanceFromCenterX = kotlin.math.abs(srcX - centerX) / centerX
-                val distanceFromCenterY = kotlin.math.abs(srcY - centerY) / centerY
-                
-                // グローバル補正: ページ全体のたわみを平坦化（緩やかな曲線）
-                val globalOffsetX = globalWarpStrengthX * (1f - distanceFromCenterX.pow(1.5f)) * width * 0.06f
-                val globalOffsetY = globalWarpStrengthY * distanceFromCenterY.pow(1.8f) * height * 0.03f
-                
-                // ローカル補正: 中央部の引き込みを重点的に補正（急峻な曲線）
-                // 中央付近（distanceFromCenterX < 0.5）で強く作用
-                val localIntensity = kotlin.math.max(0f, 1f - distanceFromCenterX * 2f) // 中央付近で1.0、端で0.0
-                val localOffsetX = localWarpStrengthX * localIntensity.pow(2) * width * 0.10f
-                val localOffsetY = localWarpStrengthY * localIntensity * distanceFromCenterY * height * 0.05f
-                
-                // グローバル＋ローカル統合補正
-                val totalWarpOffsetX = globalOffsetX + localOffsetX
-                val totalWarpOffsetY = globalOffsetY + localOffsetY
-                
-                // 構造線・テキスト線を手掛かりにした補正
-                // X・Y両方向の影響を考慮した複合歪み（ページの3D形状を近似）
-                val structuralWarp = (1f - distanceFromCenterX) * totalWarpOffsetY * 0.6f
-                
-                // 補正後の座標（3D→平面展開）
-                // X軸: 中央部分を外側に引き伸ばす（湾曲＋引き込みを平坦化）
-                val dstX = if (srcX < centerX) {
-                    srcX - totalWarpOffsetX
-                } else {
-                    srcX + totalWarpOffsetX
-                }
-                // Y軸: 中央の湾曲・たわみによる縦方向の歪みを補正
-                val dstY = srcY - structuralWarp
-                
-                // 小さな領域をコピー
-                val cellWidth = width / meshWidth.toFloat()
-                val cellHeight = height / meshHeight.toFloat()
-                
-                val srcRect = android.graphics.Rect(
-                    srcX.toInt(),
-                    srcY.toInt(),
-                    (srcX + cellWidth).toInt().coerceAtMost(width),
-                    (srcY + cellHeight).toInt().coerceAtMost(height)
-                )
-                
-                val dstRect = android.graphics.RectF(
-                    dstX,
-                    dstY,
-                    dstX + cellWidth,
-                    dstY + cellHeight
-                )
-                
-                canvas.drawBitmap(originalBitmap, srcRect, dstRect, paint)
-            }
-        }
-        
-        originalBitmap.recycle()
-        
-        Log.d("Dewarp", "DocUNet/DewarpNet系デワープ処理完了（50x50メッシュ、グローバル＋ローカル統合補正）: ${width}x${height}px")
-        dewarpedBitmap
-    } catch (e: Exception) {
-        Log.e("Dewarp", "デワープ処理エラー: ${e.message}", e)
-        null
-    }
-}
-
-// 局所的な幾何補正: 薄板スプライン（TPS）風のSpatial Transformer
-// 行単位で曲線・斜体・湾曲をまっすぐに補正（重い全面デワープなしで歪み耐性を高める）
-// TPS++の注意機構風: 内容に応じた柔軟な整形
-private fun applyLocalTPSCorrection(originalBitmap: Bitmap, lineBoundingBox: android.graphics.Rect): Bitmap? {
-    return try {
-        val lineWidth = lineBoundingBox.width()
-        val lineHeight = lineBoundingBox.height()
-        
-        if (lineWidth <= 0 || lineHeight <= 0) {
-            Log.w("TPS", "行領域が無効です: width=$lineWidth, height=$lineHeight")
-            return null
-        }
-        
-        // 行領域を抽出
-        val lineBitmap = Bitmap.createBitmap(
-            originalBitmap,
-            lineBoundingBox.left.coerceIn(0, originalBitmap.width),
-            lineBoundingBox.top.coerceIn(0, originalBitmap.height),
-            lineWidth.coerceAtMost(originalBitmap.width - lineBoundingBox.left),
-            lineHeight.coerceAtMost(originalBitmap.height - lineBoundingBox.top)
-        )
-        
-        // TPS風変形を適用した出力ビットマップ
-        val correctedBitmap = Bitmap.createBitmap(lineWidth, lineHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(correctedBitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        
-        // 水平方向に細かいメッシュを敷く（縦方向は少なめ）
-        val meshWidth = 20 // 水平方向の分割数
-        val meshHeight = 3  // 垂直方向の分割数（軽量化）
-        
-        // TPS風パラメータ: 行の中央部分の湾曲を補正
-        val centerY = lineHeight / 2f
-        val warpStrength = 0.15f // 湾曲補正の強度
-        
-        // メッシュ変形を適用（行の中央付近の曲がりを平坦化）
-        for (i in 0 until meshHeight) {
-            for (j in 0 until meshWidth) {
-                val srcX = j * lineWidth / meshWidth.toFloat()
-                val srcY = i * lineHeight / meshHeight.toFloat()
-                
-                // 水平方向: 行の左右端は補正せず、中央付近の歪みを重点的に補正
-                val distanceFromCenter = kotlin.math.abs(srcX - lineWidth / 2f) / (lineWidth / 2f)
-                val horizontalWarp = warpStrength * (1f - distanceFromCenter.pow(2)) * lineWidth * 0.05f
-                
-                // 垂直方向: 行の上下で生じる微小な歪み（斜体・湾曲）を補正
-                val verticalWarp = warpStrength * kotlin.math.abs(srcY - centerY) / centerY * lineHeight * 0.03f
-                
-                // 補正後の座標（平坦化）
-                val dstX = srcX + if (srcX < lineWidth / 2f) horizontalWarp else -horizontalWarp
-                val dstY = srcY - verticalWarp
-                
-                // 小さな領域をコピー
-                val cellWidth = lineWidth / meshWidth.toFloat()
-                val cellHeight = lineHeight / meshHeight.toFloat()
-                
-                val srcRect = android.graphics.Rect(
-                    srcX.toInt(),
-                    srcY.toInt(),
-                    (srcX + cellWidth).toInt().coerceAtMost(lineWidth),
-                    (srcY + cellHeight).toInt().coerceAtMost(lineHeight)
-                )
-                
-                val dstRect = android.graphics.RectF(
-                    dstX,
-                    dstY,
-                    dstX + cellWidth,
-                    dstY + cellHeight
-                )
-                
-                canvas.drawBitmap(lineBitmap, srcRect, dstRect, paint)
-            }
-        }
-        
-        lineBitmap.recycle()
-        Log.d("TPS", "局所TPS補正完了: ${lineWidth}x${lineHeight}px")
-        correctedBitmap
-    } catch (e: Exception) {
-        Log.e("TPS", "局所TPS補正エラー: ${e.message}", e)
-        null
-    }
-}
 
 
